@@ -1,0 +1,228 @@
+
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Frame Stock Scanner</title>
+<script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+<style>
+body{font-family:Arial;background:#f3f4f6;margin:0;padding:16px;color:#222}
+.card{max-width:480px;margin:auto;background:white;padding:20px;border-radius:14px}
+h2{text-align:center}
+button{width:100%;padding:15px;margin:8px 0;border:0;border-radius:8px;background:#202124;color:white;font-size:16px;font-weight:bold}
+.green{background:#16803c}.red{background:#b3261e}
+#reader{width:100%;margin:12px 0}
+#details{background:#f1f3f4;padding:14px;border-radius:8px;line-height:1.8}
+#status{padding:12px;background:#edf7ed;border-radius:8px;white-space:pre-line;overflow-wrap:anywhere}
+.hidden{display:none}
+</style>
+</head>
+<body>
+<div class="card">
+<h2>FRAME STOCK MANAGER</h2>
+<p style="text-align:center">Mobile Barcode Scanner</p>
+
+<button onclick="startScanner()">OPEN CAMERA</button>
+<div id="reader"></div>
+
+<div id="details" class="hidden"></div>
+
+<button id="confirm" class="green hidden" onclick="confirmDeduction()">CONFIRM DEDUCTION - 1 FRAME</button>
+<button id="cancel" class="red hidden" onclick="cancelScan()">CANCEL</button>
+
+<button id="next" class="hidden" onclick="startScanner()">SCAN NEXT FRAME</button>
+
+<div id="status">Ready to scan.</div>
+</div>
+
+<script>
+const API = "https://script.google.com/macros/s/AKfycbxArEC8FAGysgJvsh4MIIeiDw-nz88QkfZyqN7PweTcS5DDOlt9FWnIkDCyOJQOcbIpIg/exec";
+
+let scanner = null;
+let selectedCode = "";
+let product = null;
+let busy = false;
+
+function apiCall(action, code) {
+  return new Promise((resolve, reject) => {
+    const callback = "stockCallback" + Date.now() + Math.floor(Math.random()*1000);
+    const script = document.createElement("script");
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error("Server timeout. Please try again."));
+    }, 20000);
+
+    function cleanup() {
+      clearTimeout(timer);
+      delete window[callback];
+      script.remove();
+    }
+
+    window[callback] = data => {
+      cleanup();
+      if (data.success) resolve(data.data);
+      else reject(new Error(data.error || "Request failed"));
+    };
+
+    script.onerror = () => {
+      cleanup();
+      reject(new Error("Could not connect to stock sheet."));
+    };
+
+    script.src = API +
+      "?action=" + encodeURIComponent(action) +
+      "&code=" + encodeURIComponent(code) +
+      "&note=" + encodeURIComponent("Godown mobile barcode scan") +
+      "&callback=" + callback;
+
+    document.body.appendChild(script);
+  });
+}
+
+async function startScanner() {
+  try {
+    hideActions();
+    document.getElementById("details").classList.add("hidden");
+
+    if (!window.Html5Qrcode) {
+      throw new Error("Scanner library not loaded. Check internet.");
+    }
+
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      throw new Error("Camera requires HTTPS and browser permission.");
+    }
+
+    if (!scanner) scanner = new Html5Qrcode("reader");
+
+    document.getElementById("status").innerText = "Starting camera...";
+
+    const cameras = await Html5Qrcode.getCameras();
+    if (!cameras.length) throw new Error("No camera found.");
+
+    const back = cameras.find(c => /back|rear|environment/i.test(c.label));
+    const camera = back || cameras[cameras.length - 1];
+
+    await scanner.start(
+      camera.id,
+      {
+        fps: 10,
+        formatsToSupport: [Html5QrcodeSupportedFormats.CODE_39]
+      },
+      async decoded => {
+        if (busy || selectedCode) return;
+        busy = true;
+        selectedCode = decoded.replace(/\*/g,"").trim().toUpperCase();
+
+        await stopScanner();
+
+        document.getElementById("status").innerText =
+          "Barcode found: " + selectedCode + "\nChecking product...";
+
+        try {
+          product = await apiCall("lookup", selectedCode);
+          showProduct();
+        } catch(e) {
+          selectedCode = "";
+          product = null;
+          document.getElementById("status").innerText = "ERROR: " + e.message;
+          document.getElementById("next").classList.remove("hidden");
+        }
+        busy = false;
+      },
+      () => {}
+    );
+
+    document.getElementById("status").innerText =
+      "Camera active. Point at a frame barcode.";
+
+  } catch(e) {
+    busy = false;
+    document.getElementById("status").innerText = "CAMERA ERROR: " + e.message;
+  }
+}
+
+async function stopScanner() {
+  if (scanner && scanner.isScanning) await scanner.stop();
+}
+
+function showProduct() {
+  const d = document.getElementById("details");
+  d.innerHTML =
+    "<b>Product Code:</b> " + safe(product.code) +
+    "<br><b>Variety:</b> " + safe(product.variety) +
+    "<br><b>Design:</b> " + safe(product.design) +
+    "<br><b>Size:</b> " + safe(product.size) +
+    "<br><b>Current Stock:</b> " + product.stock +
+    "<br><b>Deduction:</b> 1 frame";
+
+  d.classList.remove("hidden");
+  document.getElementById("status").innerText =
+    "Please check product details before confirming.";
+
+  if (product.stock > 0) {
+    document.getElementById("confirm").classList.remove("hidden");
+  } else {
+    document.getElementById("status").innerText = "OUT OF STOCK. No deduction possible.";
+  }
+
+  document.getElementById("cancel").classList.remove("hidden");
+}
+
+function safe(value) {
+  return String(value ?? "").replace(/[&<>"']/g, c => ({
+    "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"
+  }[c]));
+}
+
+async function confirmDeduction() {
+  if (!selectedCode || busy) return;
+  busy = true;
+  document.getElementById("confirm").disabled = true;
+  document.getElementById("status").innerText = "Updating stock...";
+
+  try {
+    const result = await apiCall("deduct", selectedCode);
+    product.stock = result.balance;
+
+    document.getElementById("details").innerHTML =
+      "<b>Product:</b> " + safe(result.code) +
+      "<br><b>Variety:</b> " + safe(result.variety) +
+      "<br><b>Design:</b> " + safe(result.design) +
+      "<br><b>Size:</b> " + safe(result.size) +
+      "<br><b>Remaining Stock:</b> " + result.balance;
+
+    document.getElementById("status").innerText =
+      "SUCCESS! ONE FRAME DEDUCTED.\nRemaining stock: " + result.balance;
+
+    document.getElementById("confirm").classList.add("hidden");
+    document.getElementById("cancel").classList.add("hidden");
+    document.getElementById("next").classList.remove("hidden");
+
+  } catch(e) {
+    document.getElementById("status").innerText = "ERROR: " + e.message;
+    document.getElementById("next").classList.remove("hidden");
+  }
+
+  busy = false;
+  document.getElementById("confirm").disabled = false;
+}
+
+function cancelScan() {
+  selectedCode = "";
+  product = null;
+  busy = false;
+  document.getElementById("details").classList.add("hidden");
+  hideActions();
+  document.getElementById("status").innerText =
+    "Cancelled. No stock deducted.";
+  document.getElementById("next").classList.remove("hidden");
+}
+
+function hideActions() {
+  ["confirm","cancel","next"].forEach(id =>
+    document.getElementById(id).classList.add("hidden")
+  );
+}
+</script>
+</body>
+</html>
